@@ -418,8 +418,8 @@ const $=id=>document.getElementById(id);
 const view=$("view");
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const grp=n=>Math.round(Math.abs(n)).toString().replace(/\B(?=(\d{3})+(?!\d))/g," ");
-const fmt=n=>(n<0?"−":"")+grp(n)+" ₸";
-const sgn=n=>(n>0?"+":n<0?"−":"")+grp(n)+" ₸";
+const fmt=n=>{n=Math.round(n);return (n<0?"−":"")+grp(n)+" ₸"};
+const sgn=n=>{n=Math.round(n);return (n>0?"+":n<0?"−":"")+grp(n)+" ₸"};
 const short=v=>v>=1000?(Math.round(v/100)/10).toString().replace(".",",")+"к":String(Math.round(v));
 const monthName=m=>MONTHS[+m.slice(5)-1];
 const shiftMonth=(m,d)=>{let [y,mm]=m.split("-").map(Number);mm+=d;while(mm<1){mm+=12;y--}while(mm>12){mm-=12;y++}return `${y}-${pad(mm)}`};
@@ -463,6 +463,18 @@ function balances(txs=S.tx,md=S.monthDoc){const b={};const st=accStartOf(md);
   if(st){for(const k in st)b[k]=(b[k]||0)+(+st[k]||0)}else if(md&&md.start)b[NOACC]=md.start;
   for(const t of txs)for(const [a,d] of effects(t))b[a]=(b[a]||0)+d;return b}
 const goals=()=>settings().goals||[];
+/* Debt to yourself: a month that ended in minus is covered from savings. It is recorded as the income "Долг себе"
+   and paid back through the savings category "Вернуть долг себе". Both are found by name, so old records count too. */
+const SD_IN="долг себе",SD_OUT="вернуть долг себе";
+const sdCat=(kind,name)=>settings().cats.find(c=>c.kind===kind&&c.name.trim().toLowerCase()===name);
+function selfDebt(){const a=sdCat("inc",SD_IN),b=sdCat("exp",SD_OUT);let taken=0,back=0;
+  for(const t of ALL){if(a&&t.kind==="inc"&&t.cat===a.id)taken+=t.amount;if(b&&t.kind==="exp"&&t.cat===b.id)back+=t.amount}
+  return {taken,back,left:Math.max(0,taken-back)}}
+async function ensureSdCats(){const st=settings();const add=[];
+  if(!sdCat("inc",SD_IN))add.push({id:"c-sdin"+Date.now().toString(36),name:"Долг себе",kind:"inc",plan:0});
+  if(!sdCat("exp",SD_OUT))add.push({id:"c-sdout"+Date.now().toString(36),name:"Вернуть долг себе",kind:"exp",type:"save",plan:0});
+  if(add.length)await saveSettings({...st,cats:st.cats.concat(add)});
+  return {a:sdCat("inc",SD_IN),b:sdCat("exp",SD_OUT)}}
 const recurring=()=>(settings().recurring||[]).filter(r=>catById(r.cat));
 const goalSaved=id=>ALL.filter(t=>t.goal===id).reduce((s,t)=>s+(t.kind==="exp"?t.amount:-t.amount),0);
 const sumPlanInc=()=>cats("inc").reduce((s,c)=>s+planOf(c),0);
@@ -605,7 +617,7 @@ function vOverview(){
   if(!S.txReady)return `<section class="card"><p class="note">Загружаю…</p></section>`;
   const isCur=S.month===curMonth,isFuture=S.month>curMonth;
   const hasExp=S.tx.some(t=>t.kind==="exp");
-  return (isCur?vToday()+vAccounts()+vDebts()+vStreak()+vRecurring():vMonthEnd(isFuture)+vAccounts()+vDebts())+vCompare()+vKpis()
+  return vBackup()+(isCur?vToday()+vAccounts()+vDebts()+vSelfDebt()+vStreak()+vRecurring():vMonthEnd(isFuture)+vAccounts()+vDebts()+vSelfDebt())+vCompare()+vKpis()
     +(hasExp?vBubbles()+vCalendar():`<section class="card empty"><b>${isFuture?"Месяц ещё не начался":"Банка ждёт первую запись"}</b>Нажмите «+», и здесь появятся пузыри категорий, календарь трат и любимые места.</section>`)
     +vGoals()+vStartEnd()+vPlanFact()+(hasExp?vStructure()+vPlaces():"")+vKassa(isCur);
 }
@@ -619,7 +631,7 @@ function vToday(){
     :`Как считается: план на еду <b>${fmt(X.planDaily)}</b> минус уже потраченное <b>${fmt(X.before)}</b>, делим на ${days(X.daysLeft)}.`;
   return `<section class="card hero">${jar(lvl,110,FAM.daily[3],X.left<0?"#E98A9B":FAM.daily[0])}
     <div><span class="lbl">Сегодня на еду осталось</span>
-      <div class="big ${X.left<0?"neg":""}">${X.left<0?"−":""}${grp(X.left)}<span class="cur">₸</span></div>
+      <div class="big ${Math.round(X.left)<0?"neg":""}">${Math.round(X.left)<0?"−":""}${grp(X.left)}<span class="cur">₸</span></div>
       ${X.left<0?'<span class="badge">банка пуста</span>':""}
       <div class="meta"><span>лимит дня <b style="color:var(--ink)">${X.limit<0?"−":""}${grp(X.limit)} ₸</b></span><span>потрачено <b style="color:var(--ink)">${grp(X.today)} ₸</b></span></div></div>
     <p class="why">${why}</p>
@@ -634,10 +646,16 @@ function vAccounts(){
   if(Math.round(b[NOACC]||0))list.push({name:"Без счёта",v:b[NOACC],c:"#D9CDD2"});
   const total=list.reduce((x,y)=>x+y.v,0);const noacc=S.tx.filter(t=>!t.account&&!t.writeoff&&(t.kind==="exp"||t.kind==="inc")).length;
   return `<section class="card"><div class="head"><h2>Мои счета</h2><span class="hint">всего ${fmt(total)}</span></div>
-    <div class="accs">${list.map(x=>`<div class="acc" style="--c:${x.c}"><span class="an">${esc(x.name)}</span><span class="av ${x.v<0?"neg":""}">${fmt(x.v)}</span></div>`).join("")}</div>
+    <div class="accs">${list.map(x=>`<div class="acc" style="--c:${x.c}"><span class="an">${esc(x.name)}</span><span class="av ${Math.round(x.v)<0?"neg":""}">${fmt(x.v)}</span></div>`).join("")}</div>
     ${noacc?`<p class="note" style="margin-top:10px">${noacc} ${plural(noacc,"запись","записи","записей")} без счёта. Откройте ${plural(noacc,"её","их","их")} в «Записях» и выберите счёт, чтобы остатки сошлись.</p>`:""}
     ${S.month===curMonth?(S.recon?vRecon(b):`<button class="btn ghost" data-act="recon" style="margin-top:12px">Сверить с банком</button>`):""}</section>`;
 }
+// Data lives only on this phone, so remind to download a copy at least once a week
+function vBackup(){if(!ALL.length)return "";const lb=lsGet("budget.lastBackup");
+  const ago=lb?Math.round((new Date(todayStr+"T12:00")-new Date(lb+"T12:00"))/864e5):null;if(ago!=null&&ago<7)return "";
+  return `<section class="card"><div class="head"><h2>Сохраните копию</h2><span class="hint">${ago==null?"копий ещё не было":"последняя "+days(ago)+" назад"}</span></div>
+    <p class="note">Записи хранятся только в этом телефоне. Если очистить Safari, они пропадут. Скачайте копию и сохраните её в iCloud или Telegram.</p>
+    <button class="btn" data-act="backup" style="margin-top:12px">Скачать копию</button></section>`}
 function vDebts(){
   const list=debtState();if(!list.length)return "";
   const owed=list.filter(e=>e.dir==="out").reduce((x,e)=>x+e.v,0),owe=list.filter(e=>e.dir==="in").reduce((x,e)=>x+e.v,0);
@@ -646,14 +664,16 @@ function vDebts(){
     ${list.map(e=>{const act=S.debtAct&&S.debtAct.key===e.key?S.debtAct.a:null;const k=esc(e.key);
       return `<div class="rec">${D(e.dir==="out"?FAM.inc[0]:FAM.flex[0])}<div style="min-width:0"><div class="nm">${esc(e.name)}</div><div class="when"><b style="color:var(--ink)">${grp(e.v)} ₸</b> · ${e.dir==="out"?"должна вам":"вы должны"}</div></div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end"><button class="mini" data-dact="back" data-key="${k}">${e.dir==="out"?"Вернула":"Я вернула"}</button>${e.dir==="out"?`<button class="mini" data-dact="off" data-key="${k}">Не вернёт</button>`:""}</div></div>
-      ${act==="back"?`<div class="form-row" style="margin:0 0 12px"><input id="dAmt" class="plan-in" inputmode="numeric" value="${grp(e.v)}" aria-label="Сколько"><select id="dAcc" aria-label="Счёт">${accOpts}</select><button class="btn" data-dgo="back" data-key="${k}">Готово</button></div>`:""}
-      ${act==="off"?`<div class="form-row" style="margin:0 0 12px"><span class="note">Записать ${fmt(e.v)} как вашу трату в</span><select id="dCat" aria-label="Категория">${cats("exp").map(c=>`<option value="${c.id}"${c.id==="friends"?" selected":""}>${esc(c.name)}</option>`).join("")}</select><button class="btn" data-dgo="off" data-key="${k}">Готово</button></div>`:""}`}).join("")}</section>`;
+      ${act==="back"?`<div class="form-row" style="margin:0 0 12px"><input id="dAmt" class="plan-in" inputmode="numeric" value="${grp(e.v)}" aria-label="Сколько"><select id="dAcc" aria-label="Счёт">${accOpts}</select><input type="date" id="dDate" value="${defDate()}" aria-label="Когда вернули"><button class="btn" data-dgo="back" data-key="${k}">Готово</button></div>`:""}
+      ${act==="off"?`<div class="form-row" style="margin:0 0 12px"><span class="note">Записать ${fmt(e.v)} как вашу трату в</span><select id="dCat" aria-label="Категория">${cats("exp").map(c=>`<option value="${c.id}"${c.id==="friends"?" selected":""}>${esc(c.name)}</option>`).join("")}</select><input type="date" id="dDate" value="${defDate()}" aria-label="Дата"><button class="btn" data-dgo="off" data-key="${k}">Готово</button></div>`:""}`}).join("")}</section>`;
 }
 function vRecon(b){
   return `<div class="recon"><p class="note" style="margin-bottom:6px">Посмотрите баланс в приложениях банков и в кошельке и впишите. Разницу приложение запишет как «Сверку», и всё сойдётся.</p>
     ${accounts().map(a=>`<div class="mrow"><span>${D(accColor(a.id))} ${esc(a.name)} <small class="note">сейчас ${grp(b[a.id]||0)}</small></span><input class="plan-in" data-recon="${a.id}" inputmode="numeric" placeholder="факт"></div>`).join("")}
     <div class="form-row" style="margin-top:10px"><button class="btn" data-act="reconSave">Поправить</button><button class="btn ghost" data-act="recon">Отмена</button></div></div>`;
 }
+// Default date for actions taken while looking at a month: today in the current month, the last day in a past one
+const defDate=()=>S.month===curMonth?todayStr:S.month<curMonth?`${S.month}-${pad(daysIn(S.month))}`:`${S.month}-01`;
 const MONTHS_P=["январе","феврале","марте","апреле","мае","июне","июле","августе","сентябре","октябре","ноябре","декабре"];
 // Days in a row when food spending stayed within the daily limit
 function vStreak(){
@@ -695,12 +715,28 @@ function vGoals(){
       <span class="gp">${Math.round(Math.min(1,lv)*100)}%</span><span class="gs">${grp(sv)} из ${grp(x.target)} ₸</span><button class="mini" data-topup="${x.id}">+ Пополнить</button></div>`}).join("")}</div></section>`;
 }
 function vMonthEnd(isFuture){
-  const T=totals();const base=T.start+T.inc;const lvl=base>0?T.end/base:0;
+  const T=totals();const E=Math.round(T.end);const base=T.start+T.inc;const lvl=base>0?E/base:0;
   return `<section class="card hero">${jar(lvl,110,FAM.save[3],FAM.save[0])}
     <div><span class="lbl">${isFuture?"Ожидаемый остаток":"Осталось в конце месяца"}</span>
-      <div class="big ${T.end<0?"neg":""}">${T.end<0?"−":""}${grp(T.end)}<span class="cur">₸</span></div>
-      <div class="meta"><span>было <b style="color:var(--ink)">${fmt(T.start)}</b> + доходы <b style="color:var(--ink)">${fmt(T.inc)}</b></span><span>потрачено и отложено <b style="color:var(--ink)">${fmt(T.out)}</b></span></div></div></section>`;
+      <div class="big ${E<0?"neg":""}">${E<0?"−":""}${grp(E)}<span class="cur">₸</span></div>
+      <div class="meta"><span>было <b style="color:var(--ink)">${fmt(T.start)}</b> + доходы <b style="color:var(--ink)">${fmt(T.inc)}</b></span><span>потрачено и отложено <b style="color:var(--ink)">${fmt(T.out)}</b></span></div></div>
+      ${!isFuture&&S.month<curMonth&&E<0?`<p class="why">Месяц прожит в минус: ${fmt(-E)} взяты из сбережений. Закройте месяц, и эта сумма запишется как «Долг себе», а в ${MONTHS_P[+shiftMonth(S.month,1).slice(5)-1]} появится в плане на возврат.</p><div class="ahead"><button class="btn" data-act="closeMonth">Закрыть месяц</button></div>`:""}</section>`;
 }
+function vSelfDebt(){const d=selfDebt();if(d.taken<1)return "";const lv=d.back/d.taken;
+  return `<section class="card"><div class="head"><h2>Долг себе</h2><span class="hint">${d.left<1?"всё вернула":"осталось "+fmt(d.left)}</span></div>
+    <div class="streak">${jar(lv,70,FAM.save[3],FAM.save[0])}<div><div class="t">взяла ${fmt(d.taken)} · вернула ${fmt(d.back)}</div>
+      <p class="note" style="margin-top:4px">Деньги из сбережений, которыми закрыты месяцы в минусе.</p>
+      ${d.left>=1?`<button class="mini" data-act="sdBack" style="margin-top:8px">+ Вернуть</button>`:""}</div></div></section>`}
+async function closeMonth(btn){const T=totals();const amt=Math.round(-T.end*100)/100;if(!(amt>=1))return;btn.disabled=true;
+  try{const {a,b}=await ensureSdCats();const bl=balances();
+    const acc=accounts().map(x=>x.id).sort((x,y)=>(bl[x]||0)-(bl[y]||0))[0]||"";
+    await putTx({date:`${S.month}-${pad(daysIn(S.month))}`,month:S.month,amount:amt,kind:"inc",cat:a.id,note:"Не уложилась в месяц, взяла из сбережений",account:acc,ts:Date.now()});
+    const nm=shiftMonth(S.month,1);let doc=null;
+    if(db){const d=await P.month(nm).get();doc=d.exists?d.data():null}else doc=LOCAL.months[nm]||null;
+    doc=Object.assign({start:0},doc||{});doc.plans=Object.assign({},doc.plans||{},{[b.id]:Math.round(((doc.plans&&doc.plans[b.id])||0)+amt)});
+    if(db)await P.month(nm).set(doc);else{LOCAL.months[nm]=doc;persist()}
+    pop(btn);toast(`Долг себе ${fmt(amt)} записан. В ${MONTHS_P[+nm.slice(5)-1]} он в плане «Вернуть долг себе»`)}
+  catch(e){toast("Не получилось закрыть месяц. Попробуйте ещё раз.");btn.disabled=false}}
 function vKpis(){
   const T=totals();
   const k=(t,label,v,plan)=>`<div class="kpi" style="background:${FAM[t][3]||FAM[t][1]}"><span class="k">${label}</span><span class="v">${grp(v)} ₸</span><span class="s">${plan>0?"из "+grp(plan):"лимит не задан"}</span><div class="mb"${plan>0?"":" hidden"}><i class="${t!=="save"&&v>plan?"over":""}" style="width:${pct(v,plan)}%"></i></div></div>`;
@@ -741,7 +777,7 @@ function vStartEnd(){
   const diff=T.end-T.start;const p=T.start>0?Math.round((T.end/T.start-1)*100):null;
   return `<section class="card"><div class="head"><h2>Было и стало</h2><span class="hint">как в Excel</span></div>
     <div class="jars2"><div>${jar(T.start/max,84,FAM.save[3],FAM.save[0])}<div class="cap">на начало</div><div class="amt">${fmt(T.start)}</div></div>
-      <div>${jar(Math.max(0,T.end)/max,84,FAM.inc[3],diff>=0?FAM.inc[0]:FAM.flex[0])}<div class="cap">${S.month===curMonth?"сейчас":"на конец"}</div><div class="amt ${T.end<0?"neg":""}">${fmt(T.end)}</div></div></div>
+      <div>${jar(Math.max(0,T.end)/max,84,FAM.inc[3],diff>=0?FAM.inc[0]:FAM.flex[0])}<div class="cap">${S.month===curMonth?"сейчас":"на конец"}</div><div class="amt ${Math.round(T.end)<0?"neg":""}">${fmt(T.end)}</div></div></div>
     <div class="verdict"><div><b class="${diff>=0?"pos":"neg"}">${p==null?"—":(p>0?"+":"")+p+"%"}</b><span>${diff>=0?"на столько выросли сбережения":"на столько уменьшились сбережения"}</span></div>
       <div style="text-align:right"><b class="${diff>=0?"pos":"neg"}">${sgn(diff)}</b><span>${diff>=0?"сэкономлено в этом месяце":"потрачено сверх дохода"}</span></div></div></section>`;
 }
@@ -780,7 +816,7 @@ function vKassa(isCur){
     ${TYPES.map(t=>L(D(typeColor(t))+(t==="daily"?"Еда":TYPE_LABEL[t]),"−"+grp(T[t])+pl(t))).join("")}
     ${T.adj?L("Сверка с банком",sgn(T.adj)):""}
     ${T.debt?L("Долги: дала и вернули",sgn(T.debt)):""}
-    ${L(isCur?"Остаток сейчас":"Остаток",`<span class="${T.end<0?"neg":""}">${fmt(T.end)}</span>`,"total")}</section>`;
+    ${L(isCur?"Остаток сейчас":"Остаток",`<span class="${Math.round(T.end)<0?"neg":""}">${fmt(T.end)}</span>`,"total")}</section>`;
 }
 
 function catRow(c,f,p){
@@ -920,11 +956,11 @@ view.addEventListener("keydown",e=>{if(e.key==="Enter"&&e.target.matches(".plan-
 view.addEventListener("click",async e=>{
   const b=e.target.closest("button");if(!b)return;
   if(b.dataset.dact){const k=b.dataset.key;S.debtAct=S.debtAct&&S.debtAct.key===k&&S.debtAct.a===b.dataset.dact?null:{key:k,a:b.dataset.dact};render();return}
-  if(b.dataset.dgo){const e=debtState().find(x=>x.key===b.dataset.key);if(!e)return;b.disabled=true;
+  if(b.dataset.dgo){const e=debtState().find(x=>x.key===b.dataset.key);if(!e)return;b.disabled=true;const dd=($("dDate")&&$("dDate").value)||todayStr;
     if(b.dataset.dgo==="back"){let v=parseNum($("dAmt").value);if(!(v>0))v=e.v;v=Math.min(v,e.v);
-      await putTx({kind:"debtback",dir:e.dir,person:e.name,amount:Math.round(v*100)/100,account:$("dAcc").value,note:"Возврат долга",date:todayStr,month:curMonth,ts:Date.now()});
+      await putTx({kind:"debtback",dir:e.dir,person:e.name,amount:Math.round(v*100)/100,account:$("dAcc").value,note:"Возврат долга",date:dd,month:dd.slice(0,7),ts:Date.now()});
       toast(e.dir==="out"?`${e.name} вернула ${fmt(v)}`:`Вы вернули ${e.name} ${fmt(v)}`)}
-    else{await putTx({kind:"exp",cat:$("dCat").value,amount:e.v,person:e.name,dir:"out",writeoff:true,account:"",note:"Не вернула: "+e.name,date:todayStr,month:curMonth,ts:Date.now()});
+    else{await putTx({kind:"exp",cat:$("dCat").value,amount:e.v,person:e.name,dir:"out",writeoff:true,account:"",note:"Не вернула: "+e.name,date:dd,month:dd.slice(0,7),ts:Date.now()});
       toast(`${fmt(e.v)} записаны как трата`)}
     S.debtAct=null;pop(b);render();return}
   if(b.dataset.pay){const r=recurring().find(x=>x.id===b.dataset.pay);if(!r)return;b.disabled=true;
@@ -966,6 +1002,8 @@ view.addEventListener("click",async e=>{
       await putTx({date:todayStr,month:curMonth,amount:diff,kind:"adj",account:inp.dataset.recon,note:"Сверка",ts:Date.now()});done.push(accName(inp.dataset.recon)+" "+sgn(diff))}
     S.recon=false;render();toast(done.length?"Поправлено: "+done.join(", "):"Всё и так сходится")}
   else if(act==="carry")carryOver(b);
+  else if(act==="closeMonth")closeMonth(b);
+  else if(act==="sdBack"){const {b:rc}=await ensureSdCats();openSheet(null,{cat:rc.id,note:"Вернуть долг себе"})}
   else if(act==="xlsx")exportXlsx(b);
 });
 
@@ -989,19 +1027,27 @@ async function backup(btn){
     const data=JSON.stringify({app:"moy-budzhet",v:1,saved:new Date().toISOString(),settings:settings(),months,tx:ALL});
     const name=`Бюджет копия ${todayStr}.json`;
     if(downloads)await downloads.save({filename:name,data});
-    else{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([data],{type:"application/json"}));a.download=name;document.body.appendChild(a);a.click();a.remove()}
-  }catch(e){if(!e||e.code!=="declined")toast("Не получилось сохранить копию.")}
+    else{const file=new File([data],name,{type:"application/json"});
+      if(navigator.canShare&&navigator.canShare({files:[file]}))await navigator.share({files:[file],title:name});
+      else{const a=document.createElement("a");a.href=URL.createObjectURL(file);a.download=name;document.body.appendChild(a);a.click();a.remove()}}
+    lsSet("budget.lastBackup",todayStr);toast("Копия готова: "+ALL.length+" "+plural(ALL.length,"запись","записи","записей")+". Сохраните файл в iCloud или Telegram");render();
+  }catch(e){if(e&&e.name==="AbortError")toast("Копия не сохранена");else if(!e||e.code!=="declined")toast("Не получилось сохранить копию.")}
   btn.disabled=false;
 }
 view.addEventListener("change",async e=>{if(e.target.id!=="restoreIn"||!e.target.files[0])return;
   let d;try{d=JSON.parse(await e.target.files[0].text())}catch(_){toast("Это не файл копии бюджета.");return}
   if(!d||d.app!=="moy-budzhet"||!Array.isArray(d.tx)){toast("Это не файл копии бюджета.");return}
+  const when=d.saved?new Date(d.saved).toLocaleDateString("ru-RU"):"";
+  if(!confirm(`Загрузить копию${when?" от "+when:""}: ${d.tx.length} ${plural(d.tx.length,"запись","записи","записей")}?\n\nЗаписи из копии добавятся к тем, что уже есть. Одинаковые записи не задвоятся.`)){e.target.value="";return}
+  const cur=S.settings;if(d.settings&&cur){const ids=new Set((d.settings.cats||[]).map(c=>c.id));const aids=new Set((d.settings.accounts||[]).map(a=>a.id));
+    d.settings=Object.assign({},cur,d.settings,{cats:(d.settings.cats||[]).concat((cur.cats||[]).filter(c=>!ids.has(c.id))),
+      accounts:d.settings.accounts?d.settings.accounts.concat((cur.accounts||[]).filter(a=>!aids.has(a.id))):cur.accounts})}
   toast("Загружаю копию: "+d.tx.length+" записей…");
   try{
     if(db){await P.settings().set(d.settings);for(const [m,doc] of Object.entries(d.months||{}))await P.month(m).set(doc);
       for(const t of d.tx){const {id,...rest}=t;await P.tx().doc(id).set(rest)}ALL=d.tx}
     else{LOCAL.settings=d.settings;LOCAL.months=Object.assign(LOCAL.months,d.months||{});const ids=new Set(d.tx.map(t=>t.id));LOCAL.tx=LOCAL.tx.filter(t=>!ids.has(t.id)).concat(d.tx);ALL=LOCAL.tx;persist();S.settings=LOCAL.settings}
-    fillPlaces();subscribeMonth();toast("Копия загружена: "+d.tx.length+" записей");
+    e.target.value="";fillPlaces();subscribeMonth();toast("Копия загружена: "+d.tx.length+" записей");
   }catch(err){toast("Не получилось загрузить копию. Попробуйте ещё раз.")}
 });
 function loadScript(src){return new Promise((res,rej)=>{const s=document.createElement("script");s.src=src;s.onload=res;s.onerror=rej;document.head.appendChild(s)})}
